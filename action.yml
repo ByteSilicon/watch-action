@@ -1,0 +1,94 @@
+name: "ByteSilicon Watch: send SBOM"
+description: "Send a release's SBOM to ByteSilicon Watch, scan it, and see the result. Only the fields the scan needs leave the runner."
+author: "ByteSilicon"
+branding:
+  icon: "shield"
+  color: "blue"
+inputs:
+  token:
+    description: "Upload token from Watch (Organisation > API tokens). Keep it in a secret. Not needed for a preview."
+    required: false
+    default: ""
+  product:
+    description: "The product in Watch: its id, or its exact name. Not needed for a preview."
+    required: false
+    default: ""
+  sbom:
+    description: "An SBOM file (CycloneDX or SPDX, JSON), a build folder, or an archive of one"
+    required: false
+    default: "sbom"
+  version:
+    description: "The release's version. Default: the tag, without its v"
+    required: false
+    default: ""
+  kernel-config:
+    description: "The kernel's full .config, to set aside kernel CVEs your board does not build. Only which options are on is sent."
+    required: false
+    default: ""
+  fail-on:
+    description: "Fail the job for these priorities, for example P0 or P0,P1. Empty: only report"
+    required: false
+    default: ""
+  fail-on-known-exploited:
+    description: "true: also fail for vulnerabilities known to be used by attackers"
+    required: false
+    default: "false"
+  build-info:
+    description: "false: do not send the commit and the addresses of the repository and the run"
+    required: false
+    default: "true"
+  preview:
+    description: "true: write what would be sent to the folder watch-preview, and send nothing"
+    required: false
+    default: "false"
+  vex-file:
+    description: "Where to write the release's VEX (CycloneDX) after the scan. Empty: not written"
+    required: false
+    default: ""
+  url:
+    description: "The address of your Watch"
+    required: false
+    default: "https://watch.bytesilicon.net"
+outputs:
+  result:
+    description: "passed or failed"
+    value: ${{ steps.send.outputs.result }}
+  applies:
+    description: "Vulnerabilities that apply (with Product Security Hub)"
+    value: ${{ steps.send.outputs.applies }}
+  needs-review:
+    description: "Vulnerabilities a person has to decide (with Product Security Hub)"
+    value: ${{ steps.send.outputs.needs-review }}
+  record-url:
+    description: "Address of the release security record (with Product Security Hub)"
+    value: ${{ steps.send.outputs.record-url }}
+runs:
+  using: "composite"
+  steps:
+    - id: send
+      shell: bash
+      # Inputs go in as variables, never into the script's text, so that a tag or a name cannot become a command.
+      env:
+        BSWATCH_TOKEN: ${{ inputs.token }}
+        BSWATCH_URL: ${{ inputs.url }}
+        BSWATCH_PRODUCT: ${{ inputs.product }}
+        IN_SBOM: ${{ inputs.sbom }}
+        IN_VERSION: ${{ inputs.version }}
+        IN_KERNEL_CONFIG: ${{ inputs.kernel-config }}
+        IN_FAIL_ON: ${{ inputs.fail-on }}
+        IN_FAIL_KEV: ${{ inputs.fail-on-known-exploited }}
+        IN_BUILD_INFO: ${{ inputs.build-info }}
+        IN_PREVIEW: ${{ inputs.preview }}
+        IN_VEX_FILE: ${{ inputs.vex-file }}
+        ACTION_FOLDER: ${{ github.action_path }}
+      run: |
+        set -euo pipefail
+        python=$(command -v python3 || command -v python) || { echo "::error::This action needs Python 3.9 or later on the runner."; exit 2; }
+        if [ -z "$IN_VERSION" ] && [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then IN_VERSION=$GITHUB_REF_NAME; fi
+        args=(--auto --version "${IN_VERSION#v}" --fail-on "$IN_FAIL_ON")
+        if [ -n "$IN_KERNEL_CONFIG" ]; then args+=(--build "$IN_KERNEL_CONFIG"); fi
+        if [ "$IN_FAIL_KEV" = "true" ]; then args+=(--fail-on-kev); fi
+        if [ "$IN_BUILD_INFO" = "false" ]; then args+=(--no-build-info); fi
+        if [ "$IN_PREVIEW" = "true" ]; then args+=(--preview watch-preview); fi
+        if [ -n "$IN_VEX_FILE" ]; then args+=(--vex-out "$IN_VEX_FILE"); fi
+        "$python" -I "$ACTION_FOLDER/bswatch-upload.py" "${args[@]}" -- "$IN_SBOM"

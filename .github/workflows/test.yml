@@ -1,0 +1,33 @@
+# Proves on every change that a preview works on each system and that nothing else gets out.
+name: test
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  preview:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Put things in the folder that must not get out
+        shell: bash
+        run: |
+          mkdir -p build/app && cp -r example/sbom build/image
+          echo '{"private_key": "CANARY"}' > build/app/credentials.json
+          echo 'psk="CANARY"' > build/app/wifi.conf
+          "$(command -v python3 || command -v python)" example/plant.py build/image/bom.json
+      - uses: ./
+        with:
+          sbom: build
+          preview: true
+      - name: Check what would be sent
+        shell: bash
+        run: |
+          test "$(find watch-preview -type f | wc -l)" -eq 1
+          grep -q '"name":"curl"' watch-preview/image/bom.json
+          if grep -rq CANARY watch-preview; then echo '::error::something got out'; exit 1; fi

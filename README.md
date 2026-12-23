@@ -16,7 +16,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: PratikAutade22/bytesilicon-watch-action@v1
+      - uses: bytesilicon/watch-action@v1
         with:
           token: ${{ secrets.BSWATCH_TOKEN }}
           product: "My product"
@@ -32,7 +32,7 @@ If a job builds your firmware, add the step after the build and give it the outp
 ## See first what would be sent
 
 ```yaml
-      - uses: PratikAutade22/bytesilicon-watch-action@v1
+      - uses: bytesilicon/watch-action@v1
         with:
           sbom: sbom/bom.json
           preview: true
@@ -96,3 +96,7 @@ Outputs: `result` (`passed` or `failed`), and with Product Security Hub `applies
 Runs on Linux, macOS and Windows runners with Python 3.9 or later, which GitHub's own runners have.
 
 Questions, or found a problem? Write to hello@bytesilicon.net. Please report a security problem there too, not in a public issue.
+
+## Licence
+
+[Apache License 2.0](LICENSE). The licence covers this action's code, not the names and logos of ByteSilicon.

@@ -54,6 +54,7 @@ No file is sent as it is. The action recognises files by their content and write
 | Decisions of your build (VEX, Yocto `CVE_STATUS` and cve-check) | CVE id, state, and the reason you wrote |
 | Kernel `.config` | Which options are on. For text and number options only that they are set, not their value |
 | Lists of compiled files | Paths inside the source tree of the kernel and the boot loader |
+| The kernel's origin | Only with `compare-kernel: true`: the address of the kernel's public repository and the commit. An address on any other host than the known public ones is not sent |
 | The run | Version, date and run number. The commit and the addresses of the repository and the run, unless you set `build-info: false` |
 
 ## What is not sent
@@ -68,6 +69,17 @@ If something that looks like a key or a token is found in a field that would be 
 
 The words you write as a reason for a CVE decision are sent as they are, without email addresses. Component names are sent too: they are what is checked. If a name itself is confidential, change it in the SBOM.
 
+## Which security fixes is the vendor's kernel missing?
+
+```yaml
+          compare-kernel: true
+```
+
+Chip vendors ship their own Linux kernel, often months behind the public one. With Product Security Hub, Watch loads the vendor's public kernel, looks for the
+code of every public fix in it, and lists those your product is missing. It takes one to three minutes and never fails the job.
+
+If your build's SBOM names the kernel's repository and commit, as Yocto's does, nothing else is needed. Otherwise give `kernel-commit` and `kernel-vendor`.
+
 ## Settings
 
 | Input | Default | Meaning |
@@ -79,12 +91,17 @@ The words you write as a reason for a CVE decision are sent as they are, without
 | `kernel-config` | | The kernel's full `.config`: sets aside kernel CVEs your board does not build |
 | `fail-on` | | `P0` or `P0,P1` fails the job for such findings. Empty only reports |
 | `fail-on-known-exploited` | `false` | Also fail for vulnerabilities used by attackers |
+| `fail-on-modification` | `false` | Also fail while nobody has decided whether the release needs a new CRA assessment (Product Security Hub) |
+| `compare-kernel` | `false` | Compare your chip vendor's kernel with the newest version of its line (Product Security Hub) |
+| `kernel-commit` | from the SBOM | The kernel commit your build used |
+| `kernel-vendor` | from the SBOM | `ti`, `nxp`, `raspberrypi`, `st`, `amd`, `altera`, `microchip`, `renesas`, `rockchip`, `yocto` or `stable` |
+| `kernel-repository` | | Instead of a vendor: a public repository on github.com or gitlab.com |
 | `build-info` | `true` | `false` leaves out the commit and the repository's and the run's address |
 | `preview` | `false` | `true` writes to `watch-preview` and sends nothing |
 | `vex-file` | | Write the release's VEX to this file |
 | `url` | `https://watch.bytesilicon.net` | Your Watch |
 
-Outputs: `result` (`passed` or `failed`), and with Product Security Hub `applies`, `needs-review` and `record-url`.
+Outputs: `result` (`passed` or `failed`), and with Product Security Hub `applies`, `needs-review`, `record-url`, `kernel-fixes-missing` and `kernel-fixes-urgent`.
 
 ## Security
 

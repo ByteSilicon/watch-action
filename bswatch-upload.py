@@ -815,6 +815,10 @@ def markdown(summary: dict) -> str:
             fix = (item.get("fix") or "").replace("|", "/")
             lines.append(f"| {item['vulnerability']} | {item['component']} {item.get('version', '')} | "
                          f"{item.get('priority', '')} | {fix} |")
+    kernel = summary.get("kernel")
+    if kernel and kernel.get("missing"):
+        lines += ["", f"Kernel: {kernel['missing']['total']:,} security fixes missing in Linux {kernel['kernel']} of {kernel['vendor']}, "
+                      f"{kernel['missing']['urgent']:,} of them urgent. [Kernel update report]({kernel['url']})"]
     if summary.get("record_url"):
         lines += ["", f"[Release security record]({summary['record_url']})"]
     return "\n".join(lines) + "\n"
@@ -854,6 +858,8 @@ def github_outputs(path: str, summary: dict, args) -> None:
     v = summary.get("verdicts") or {}
     values = {"result": "failed" if summary["gate"]["result"] == "fail" else "passed", "applies": v.get("applies", ""),
               "needs-review": v.get("review", ""), "record-url": summary.get("record_url", ""), "vex": args.vex_out or ""}
+    missing = (summary.get("kernel") or {}).get("missing") or {}
+    values |= {"kernel-fixes-missing": missing.get("total", ""), "kernel-fixes-urgent": missing.get("urgent", "")}
     with open(path, "a", encoding="utf-8") as handle:
         handle.writelines(f"{key}={' '.join(str(value).split())}\n" for key, value in values.items())
 
@@ -867,6 +873,54 @@ def resolve_product(base: str, token: str, value: str) -> str | None:
         return None
     hits = [p for p in answer.get("products", []) if p["name"].lower() == value.lower()]
     return str(hits[0]["id"]) if len(hits) == 1 else None
+
+
+# Where a kernel may come from for the comparison. Any other address stays on this computer.
+PUBLIC_KERNELS = re.compile(r"^(?:github\.com|gitlab\.com|git\.ti\.com|git\.kernel\.org|git\.yoctoproject\.org|source\.codeaurora\.org)/")
+GIT_SOURCE = re.compile(rb"git\+?(?:https?|git|ssh)?://([\w.@:/~+-]{3,200}?)(?:;[\w=./;-]{0,200})?@([0-9a-f]{40})(?![0-9a-f])")
+
+
+def kernel_source(source: Path) -> tuple[str, str]:
+    """(public repository, commit) of the kernel, as the build's SBOM names it, or ("", ""). Addresses are never part of what is
+    sent, so this is read apart, and only when --kernel asks for it. Certain only when exactly one kernel is named."""
+    found = set()
+    for name, read in read_source(source):
+        if not name.lower().endswith(".json"):
+            continue
+        try:
+            data = read()
+        except (Refused, OSError):
+            continue
+        for address, commit in GIT_SOURCE.findall(data):
+            address = address.decode("ascii", "replace").rsplit("@", 1)[-1].lower() if b"@" in address else address.decode("ascii", "replace")
+            last = "/".join(re.sub(r"(?:\.git)?/*$", "", address).lower().split("/")[-2:])
+            if re.search(r"linux|kernel", last) and not re.search(r"cache|meta|firmware|headers|tools|module", last):
+                found.add((re.sub(r"(?:\.git)?/*$", "", address), commit.decode()))
+    if len(found) != 1:
+        return "", ""
+    address, commit = found.pop()
+    return (f"https://{address}", commit) if PUBLIC_KERNELS.match(address) else ("", "")
+
+
+def compare_kernel(base: str, token: str, summary: dict, wanted: dict, deadline: float) -> None:
+    """Never fails the build: the vendor's server may be away, and the gate has its own rules."""
+    address = f"{base}/api/v1/hub/releases/{summary['id']}/kernel"
+    status, answer = call("POST", address, token, json.dumps(wanted).encode(), "application/json")
+    if status != 202:
+        print(f"The kernel was not compared (HTTP {status}): {answer.get('error', '')}", file=sys.stderr)
+        return
+    print("Comparing the kernel; this takes one to three minutes.")
+    code, _ = wait_job(token, answer["status_url"], deadline)
+    if code:
+        return
+    status, kernel = call("GET", address, token)
+    if status != 200:
+        print(f"Could not read the kernel update report (HTTP {status}): {kernel.get('error', '')}", file=sys.stderr)
+        return
+    summary["kernel"] = kernel
+    print(f"Linux {kernel['kernel']} of {kernel['vendor']} compared with {kernel['compared_with']}: {kernel['headline'] or 'not comparable'}.")
+    if kernel.get("missing"):
+        print(f"  {kernel['missing']['urgent']} of them urgent; {kernel['conflicts']['files_in_this_product']} files do not fit. {kernel['url']}")
 
 
 def main(argv=None, env=None) -> int:
@@ -900,6 +954,13 @@ def main(argv=None, env=None) -> int:
     parser.add_argument("--fail-on", default="P0", help="Priorities that fail the gate (default P0; '' never fails)")
     parser.add_argument("--fail-on-kev", action="store_true", help="Also fail on known-exploited findings")
     parser.add_argument("--fail-on-review", action="store_true", help="Hub: also fail while findings need review")
+    parser.add_argument("--fail-on-modification", action="store_true",
+                        help="Hub: also fail while nobody has decided whether the release needs a new CRA assessment")
+    parser.add_argument("--kernel", action="store_true",
+                        help="Hub: compare the vendor's kernel with the newest version of its line (which kernel: from the SBOM, or below)")
+    parser.add_argument("--kernel-ref", default="", help="The commit (or tag, branch) your build used")
+    parser.add_argument("--kernel-vendor", default="", help="Whose kernel: ti, nxp, raspberrypi, st, ... (default: from the SBOM)")
+    parser.add_argument("--kernel-repository", default="", help="Or the address of a public repository on github.com or gitlab.com")
     parser.add_argument("--vex-out", help="Write the version's VEX here after the check")
     parser.add_argument("--vex-format", default="cyclonedx", choices=["cyclonedx", "openvex", "csaf"])
     parser.add_argument("--summary-out", help="Write the result as JSON here")
@@ -926,6 +987,12 @@ def main(argv=None, env=None) -> int:
         print(f"  {name}: {what}, {len(data) / 1000:,.0f} KB")
     if len(found) > 40:
         print(f"  and {len(found) - 40} more")
+    ask_kernel = args.kernel or args.kernel_ref or args.kernel_vendor or args.kernel_repository
+    kernel = {"vendor": args.kernel_vendor, "repository": args.kernel_repository, "ref": args.kernel_ref}
+    if args.kernel and not any(kernel.values()):
+        kernel["repository"], kernel["ref"] = kernel_source(source)
+        if kernel["repository"]:
+            print(f"  for the kernel comparison: {kernel['repository']}, commit {kernel['ref']}")
     if args.preview:
         folder = Path(args.preview)
         for name, data, _ in [*found, *build, *vex]:
@@ -980,7 +1047,8 @@ def main(argv=None, env=None) -> int:
         if code:
             return code
         query = urllib.parse.urlencode({"fail_on": args.fail_on, "fail_on_kev": int(args.fail_on_kev),
-                                        "fail_on_review": int(args.fail_on_review)})
+                                        "fail_on_review": int(args.fail_on_review),
+                                        "fail_on_modification": int(args.fail_on_modification)})
         while True:
             status, summary = call("GET", f"{answer['summary_url']}?{query}", token)
             if status != 200:
@@ -994,11 +1062,18 @@ def main(argv=None, env=None) -> int:
         v = summary["verdicts"]
         print(f"{v['applies']} apply, {v['review']} need review, {v['not_applicable']} do not apply"
               f" ({summary.get('applies_known_exploited', 0)} that apply are known exploited).")
+        if summary.get("modification") and summary["modification"]["compared_with"]:
+            m = summary["modification"]
+            decided = m["conclusion"] and m["approval"] == "approved"
+            print(f"New CRA assessment? {m['conclusion'].replace('_', ' ') + ', decided' if decided else m['label']}"
+                  f" (compared with {m['compared_with']['label']}).")
         if summary.get("changes"):
             vv = summary["changes"]["vulnerabilities"]
             print(f"Since {summary['changes']['previous']['version']}: {vv['newly_identified']} new, "
                   f"{vv['resolved']} resolved, {vv['still_present']} still present.")
         gate = summary["gate"]
+        if ask_kernel:
+            compare_kernel(base, token, summary, kernel, deadline)
         if args.record_out:
             status, record = call("GET", f"{base}/api/v1/hub/releases/{summary['id']}/record", token)
             if status == 200:
@@ -1008,6 +1083,8 @@ def main(argv=None, env=None) -> int:
                 print(f"Could not fetch the release security record (HTTP {status}).", file=sys.stderr)
         print(f"Release security record: {summary['record_url']}")
     else:
+        if ask_kernel:
+            print("The kernel is not compared: that needs the Product Security Hub.", file=sys.stderr)
         product = resolve_product(base, token, args.product)
         if product is None:
             return fail(f"No single Watch product is called {args.product!r}; give its id.")
@@ -1055,8 +1132,11 @@ def main(argv=None, env=None) -> int:
             handle.write(markdown(summary))
     if env.get("GITHUB_OUTPUT"):
         github_outputs(env["GITHUB_OUTPUT"], summary, args)
-    if gate["result"] == "fail" and (args.fail_on or args.fail_on_kev or args.fail_on_review):
-        print(f"Gate FAILED: {len(gate['blocking'])} finding(s) block the release:", file=sys.stderr)
+    if gate["result"] == "fail" and (args.fail_on or args.fail_on_kev or args.fail_on_review or args.fail_on_modification):
+        if gate.get("modification"):
+            print(f"Gate FAILED: {gate['modification']} Open the release's modification check in the Hub.", file=sys.stderr)
+        if gate["blocking"]:
+            print(f"Gate FAILED: {len(gate['blocking'])} finding(s) block the release:", file=sys.stderr)
         for item in gate["blocking"][:20]:
             print(f"  {item['priority']} {item['vulnerability']} in {item['component']}: "
                   f"{item.get('fix') or item['reason']}", file=sys.stderr)

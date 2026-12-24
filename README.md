@@ -54,7 +54,7 @@ No file is sent as it is. The action recognises files by their content and write
 | Decisions of your build (VEX, Yocto `CVE_STATUS` and cve-check) | CVE id, state, and the reason you wrote |
 | Kernel `.config` | Which options are on. For text and number options only that they are set, not their value |
 | Lists of compiled files | Paths inside the source tree of the kernel and the boot loader |
-| The kernel's origin | Only with `compare-kernel: true`: the address of the kernel's public repository and the commit. An address on any other host than the known public ones is not sent |
+| The kernel's origin | Only with `compare-kernel: true`: the address of the kernel's public repository, the vendor's commit, and the number of your patches or commits on top. Never their names, authors or content. An address on any other host than the known public ones is not sent |
 | The run | Version, date and run number. The commit and the addresses of the repository and the run, unless you set `build-info: false` |
 
 ## What is not sent
@@ -78,7 +78,23 @@ The words you write as a reason for a CVE decision are sent as they are, without
 Chip vendors ship their own Linux kernel, often months behind the public one. With Product Security Hub, Watch loads the vendor's public kernel, looks for the
 code of every public fix in it, and lists those your product is missing. It takes one to three minutes and never fails the job.
 
-If your build's SBOM names the kernel's repository and commit, as Yocto's does, nothing else is needed. Otherwise give `kernel-commit` and `kernel-vendor`.
+The comparison needs the **vendor's commit your kernel is based on**:
+
+| Your kernel | What to set |
+|---|---|
+| Yocto with an SPDX 3 SBOM | Nothing. The SBOM names the commit, and how many patches your recipes put on top |
+| Your own private Git copy | `kernel-vendor`, and `kernel-source` with the folder of the copy. Check it out with its history (`fetch-depth: 0`) |
+| Your own public copy on GitHub or GitLab | `kernel-repository` and `kernel-commit` with your own commit: then your patches are compared too |
+| Anything else | `kernel-vendor`, `kernel-commit` and `kernel-own-patches` |
+
+```yaml
+          compare-kernel: true
+          kernel-vendor: ti
+          kernel-source: linux
+```
+
+Your own patches are not compared, because we never see them, and the report says so: "7 patches on top". A security fix among them counts as missing until you record it
+as fixed. `kernel-source` needs Git; it loads the vendor's list of commits into a temporary folder and tells the vendor's server nothing about your copy.
 
 ## Settings
 
@@ -93,9 +109,11 @@ If your build's SBOM names the kernel's repository and commit, as Yocto's does, 
 | `fail-on-known-exploited` | `false` | Also fail for vulnerabilities used by attackers |
 | `fail-on-modification` | `false` | Also fail while nobody has decided whether the release needs a new CRA assessment (Product Security Hub) |
 | `compare-kernel` | `false` | Compare your chip vendor's kernel with the newest version of its line (Product Security Hub) |
-| `kernel-commit` | from the SBOM | The kernel commit your build used |
+| `kernel-commit` | from the SBOM | The vendor's commit your kernel is based on, not one of your own |
 | `kernel-vendor` | from the SBOM | `ti`, `nxp`, `raspberrypi`, `st`, `amd`, `altera`, `microchip`, `renesas`, `rockchip`, `yocto` or `stable` |
 | `kernel-repository` | | Instead of a vendor: a public repository on github.com or gitlab.com |
+| `kernel-source` | | Your own Git copy of the kernel: the vendor's commit is found in its history |
+| `kernel-own-patches` | | `true` or `false`: do you add your own patches? Only needed when nothing else shows it |
 | `build-info` | `true` | `false` leaves out the commit and the repository's and the run's address |
 | `preview` | `false` | `true` writes to `watch-preview` and sends nothing |
 | `vex-file` | | Write the release's VEX to this file |

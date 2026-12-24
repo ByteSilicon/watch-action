@@ -37,6 +37,7 @@ import ssl
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -816,9 +817,10 @@ def markdown(summary: dict) -> str:
             lines.append(f"| {item['vulnerability']} | {item['component']} {item.get('version', '')} | "
                          f"{item.get('priority', '')} | {fix} |")
     kernel = summary.get("kernel")
-    if kernel and kernel.get("missing"):
-        lines += ["", f"Kernel: {kernel['missing']['total']:,} security fixes missing in Linux {kernel['kernel']} of {kernel['vendor']}, "
-                      f"{kernel['missing']['urgent']:,} of them urgent. [Kernel update report]({kernel['url']})"]
+    if kernel:
+        urgent = f", {kernel['missing']['urgent']:,} of them urgent" if kernel.get("missing") and kernel["missing"]["total"] else ""
+        lines += ["", f"Linux {kernel['kernel']} of {kernel['vendor']}: {kernel['headline'] or 'not comparable'}{urgent}. "
+                      f"[Kernel update report]({kernel['url']})"]
     if summary.get("record_url"):
         lines += ["", f"[Release security record]({summary['record_url']})"]
     return "\n".join(lines) + "\n"
@@ -880,10 +882,37 @@ PUBLIC_KERNELS = re.compile(r"^(?:github\.com|gitlab\.com|git\.ti\.com|git\.kern
 GIT_SOURCE = re.compile(rb"git\+?(?:https?|git|ssh)?://([\w.@:/~+-]{3,200}?)(?:;[\w=./;-]{0,200})?@([0-9a-f]{40})(?![0-9a-f])")
 
 
-def kernel_source(source: Path) -> tuple[str, str]:
-    """(public repository, commit) of the kernel, as the build's SBOM names it, or ("", ""). Addresses are never part of what is
-    sent, so this is read apart, and only when --kernel asks for it. Certain only when exactly one kernel is named."""
-    found = set()
+# The vendors' public repositories, for --kernel-source. The server knows the same ones (GET .../kernel with a wrong vendor lists them).
+VENDOR_KERNELS = {
+    "amd": "https://github.com/Xilinx/linux-xlnx", "altera": "https://github.com/altera-fpga/linux-socfpga",
+    "microchip": "https://github.com/linux4microchip/linux", "nxp": "https://github.com/nxp-imx/linux-imx",
+    "raspberrypi": "https://github.com/raspberrypi/linux", "renesas": "https://github.com/renesas-rz/rz_linux-cip",
+    "rockchip": "https://github.com/rockchip-linux/kernel", "st": "https://github.com/STMicroelectronics/linux",
+    "ti": "https://github.com/TexasInstruments/ti-linux-kernel", "yocto": "https://git.yoctoproject.org/linux-yocto",
+    "stable": "https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git"}
+
+
+def patches_on(doc, commit: str) -> int | None:
+    """How many patches the recipe of the kernel puts on top of its source. Yocto's SPDX 3 names a recipe's sources and patches as the
+    inputs of one step. None: the file does not say."""
+    if not isinstance(doc, dict) or not isinstance(doc.get("@graph"), list):
+        return None
+    items = [e for e in doc["@graph"] if isinstance(e, dict)]
+    kernel = {e.get("spdxId") for e in items if str(e.get("software_downloadLocation", "")).endswith("@" + commit)}
+    patches = {e.get("spdxId") for e in items if e.get("software_primaryPurpose") == "patch"}
+    counts = [len(patches & to) for e in items if e.get("relationshipType") == "hasInput"
+              for to in [{x for x in _items_of(e.get("to")) if isinstance(x, str)}] if kernel & to]
+    return max(counts, default=None)
+
+
+def _items_of(value) -> list:
+    return value if isinstance(value, list) else [value]
+
+
+def kernel_source(source: Path) -> tuple[str, str, int | None]:
+    """(public repository, commit, patches on top) of the kernel, as the build's SBOM names them, or ("", "", None). Addresses are never
+    part of what is sent, so this is read apart, and only when --kernel asks for it. Certain only when exactly one kernel is named."""
+    found, patches = set(), []
     for name, read in read_source(source):
         if not name.lower().endswith(".json"):
             continue
@@ -891,15 +920,133 @@ def kernel_source(source: Path) -> tuple[str, str]:
             data = read()
         except (Refused, OSError):
             continue
+        here = set()
         for address, commit in GIT_SOURCE.findall(data):
-            address = address.decode("ascii", "replace").rsplit("@", 1)[-1].lower() if b"@" in address else address.decode("ascii", "replace")
-            last = "/".join(re.sub(r"(?:\.git)?/*$", "", address).lower().split("/")[-2:])
+            address = re.sub(r"(?:\.git)?/*$", "", address.decode("ascii", "replace").rsplit("@", 1)[-1])
+            last = "/".join(address.lower().split("/")[-2:])
             if re.search(r"linux|kernel", last) and not re.search(r"cache|meta|firmware|headers|tools|module", last):
-                found.add((re.sub(r"(?:\.git)?/*$", "", address), commit.decode()))
+                here.add((address, commit.decode()))
+        found |= here
+        if here:
+            try:
+                patches += [n for _, c in here if (n := patches_on(json.loads(data), c)) is not None]
+            except (ValueError, RecursionError):
+                pass
     if len(found) != 1:
-        return "", ""
+        return "", "", None
     address, commit = found.pop()
-    return (f"https://{address}", commit) if PUBLIC_KERNELS.match(address) else ("", "")
+    known = max(patches, default=None)
+    return (f"https://{address}", commit, known) if PUBLIC_KERNELS.match(address.lower()) else ("", "", known)
+
+
+class NoBase(Exception):
+    """Why the vendor's commit was not found, for the person who reads the log."""
+
+
+def _git(folder, *args, timeout: int = 120, ok=(0,)) -> str:
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_DEFAULT_HASH": "sha1", "GIT_OPTIONAL_LOCKS": "0", "LC_ALL": "C"}
+    try:
+        done = subprocess.run(["git", "-C", str(folder), *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE,  # noqa: S607
+                              timeout=timeout, env=env, check=False)
+    except FileNotFoundError:
+        raise NoBase("Git is not installed here") from None
+    except subprocess.TimeoutExpired:
+        raise NoBase("the vendor's server took too long") from None
+    if done.returncode not in ok:
+        raise NoBase(done.stderr.decode("utf-8", "replace").strip()[-300:] or f"git {args[0]} failed")
+    return done.stdout.decode("utf-8", "replace") if ok == (0,) else str(done.returncode)
+
+
+def _version_at(folder, commit: str) -> str:
+    text = _git(folder, "show", f"{commit}:Makefile")
+    found = dict(re.findall(r"^(VERSION|PATCHLEVEL|SUBLEVEL)[ \t]*=[ \t]*(\d+)", text[:4000], re.M))
+    if "VERSION" not in found or "PATCHLEVEL" not in found:
+        raise NoBase("this folder holds no Linux kernel")
+    return ".".join(found.get(k, "0") for k in ("VERSION", "PATCHLEVEL", "SUBLEVEL"))
+
+
+def kernel_base(folder: Path, repository: str) -> tuple[str, int, bool]:
+    """(the newest commit of a kernel source folder that is also in the vendor's public repository, how many commits come after it,
+    whether files are changed without a commit). Everything happens on this computer. Of the vendor only the list of commits since the
+    last public "Linux x.y.z" is loaded, into an empty temporary folder, so its server learns nothing about the folder."""
+    head = _git(folder, "rev-parse", "HEAD").strip()
+    version = _version_at(folder, head)
+    line = ".".join(version.split(".")[:2])
+    public = _git(folder, "log", "-1", "--format=%H %ct", f"--grep=^Linux {re.escape(line)}\\(\\.[0-9]*\\)\\?$", head).split()
+    if not public:
+        raise NoBase(f"its history does not reach back to a public Linux {line} (with actions/checkout: fetch-depth: 0)")
+    if repository == VENDOR_KERNELS["stable"]:
+        base = public[0]
+    else:
+        ours = _git(folder, "rev-list", "--first-parent", head, f"^{public[0]}").split()
+        ours += _git(folder, "rev-list", "--topo-order", head, f"^{public[0]}").split()
+        base = ""
+        for theirs in _vendor_commits(repository, line, int(public[1])):
+            base = base or next((c for c in ours if c in theirs), "")
+            if base:
+                break
+        if not base:
+            raise NoBase(f"none of its commits since the last public Linux {line} is in the vendor's repository today. Give the commit with "
+                         "--kernel-ref")
+    held = _version_at(folder, base)
+    if held != version:
+        raise NoBase(f"it is Linux {version}, but the vendor's newest commit in it is Linux {held}: you merged newer public versions "
+                     "yourselves. Such a kernel cannot be compared yet")
+    changed = _git(folder, "diff", "--quiet", "HEAD", "--", ok=(0, 1), timeout=600) == "1"
+    return base, int(_git(folder, "rev-list", "--count", f"{base}..{head}")), changed
+
+
+def _vendor_commits(repository: str, line: str, since: int):
+    """The commits of each of the vendor's branches for the line since then, one branch after the other: a few seconds and a megabyte
+    each. Then its newest tags, for a branch that has been rewritten."""
+    with tempfile.TemporaryDirectory(prefix="bswatch-kernel-") as made:
+        _git(made, "init", "-q", "--bare", ".")
+        _git(made, "remote", "add", "origin", repository)
+        names = [x.split("\t")[1] for x in _git(made, "ls-remote", "--heads", "--tags", "origin").splitlines() if not x.endswith("^{}")]
+        near = [n for n in names if re.search(rf"(?<![\d.]){re.escape(line)}(?!\d)", n) and not re.search(r"/v?[\d.]+(?:-rc\d+)?$", n)]
+        heads = [n for n in near if n.startswith("refs/heads/")] or [n for n in names if n.startswith("refs/heads/")]
+        for group in (heads[:40], [n for n in reversed(near) if n.startswith("refs/tags/")][:40]):
+            commits: set[str] = set()
+            for name in group:
+                try:
+                    _git(made, "fetch", "-q", "--no-tags", "--filter=tree:0", f"--shallow-since={since - 1}", "origin", f"+{name}:refs/vendor/at",
+                         timeout=300)
+                except NoBase:
+                    continue  # nothing new on this branch since then
+                commits |= set(_git(made, "rev-list", "refs/vendor/at").split())
+            yield commits
+
+
+def which_kernel(args, source: Path) -> dict:
+    """What the server is told about the kernel, and one line for the log. Never a private address, name or commit."""
+    kernel = {"vendor": args.kernel_vendor, "repository": args.kernel_repository, "ref": args.kernel_ref}
+    named, commit, patches = kernel_source(source)
+    if not any(kernel.values()):
+        kernel["repository"], kernel["ref"] = named, commit
+    if patches is not None and kernel["ref"] in ("", commit):
+        kernel |= {"own_patches": patches, "own_found": "sbom"}
+    if args.kernel_source:
+        repository = kernel["repository"] or VENDOR_KERNELS.get(kernel["vendor"], "")
+        try:
+            if not repository:
+                raise NoBase("say whose kernel it is: --kernel-vendor or --kernel-repository")
+            if not Path(args.kernel_source).is_dir():
+                raise NoBase("there is no such folder")
+            base, count, changed = kernel_base(Path(args.kernel_source), repository)
+            kernel |= {"ref": base, "own_patches": count, "own_found": "git"}
+            if changed:
+                kernel["own_changes"] = True
+            print(f"  {args.kernel_source}: based on the vendor's commit {base}, {count} own commit{'' if count == 1 else 's'} on top"
+                  + (", and changes without a commit" if changed else ""))
+        except NoBase as exc:
+            print(f"The vendor's commit was not found in {args.kernel_source}: {exc}.", file=sys.stderr)
+    if args.kernel_own_patches:
+        kernel["own_changes"] = args.kernel_own_patches == "true"
+    if kernel["repository"]:
+        print(f"  for the kernel comparison: {kernel['repository']}, commit {kernel['ref'] or 'the newest'}")
+    if kernel.get("own_patches") is not None and kernel["own_found"] == "sbom":
+        print(f"  patches on top of it, by the SBOM: {kernel['own_patches']} (only the number is sent)")
+    return kernel
 
 
 def compare_kernel(base: str, token: str, summary: dict, wanted: dict, deadline: float) -> None:
@@ -919,8 +1066,9 @@ def compare_kernel(base: str, token: str, summary: dict, wanted: dict, deadline:
         return
     summary["kernel"] = kernel
     print(f"Linux {kernel['kernel']} of {kernel['vendor']} compared with {kernel['compared_with']}: {kernel['headline'] or 'not comparable'}.")
-    if kernel.get("missing"):
-        print(f"  {kernel['missing']['urgent']} of them urgent; {kernel['conflicts']['files_in_this_product']} files do not fit. {kernel['url']}")
+    if kernel.get("missing") and kernel["missing"]["total"]:
+        print(f"  {kernel['missing']['urgent']} of them urgent; {kernel['conflicts']['files_in_this_product']} files do not fit.")
+    print(f"  {kernel['url']}")
 
 
 def main(argv=None, env=None) -> int:
@@ -961,6 +1109,10 @@ def main(argv=None, env=None) -> int:
     parser.add_argument("--kernel-ref", default="", help="The commit (or tag, branch) your build used")
     parser.add_argument("--kernel-vendor", default="", help="Whose kernel: ti, nxp, raspberrypi, st, ... (default: from the SBOM)")
     parser.add_argument("--kernel-repository", default="", help="Or the address of a public repository on github.com or gitlab.com")
+    parser.add_argument("--kernel-source", metavar="FOLDER", default="",
+                        help="Your own Git copy of the kernel: the vendor's commit it is based on is found in its history, on this computer")
+    parser.add_argument("--kernel-own-patches", choices=["true", "false", ""], default="",
+                        help="Say whether you change the vendor's kernel yourselves, when neither the SBOM nor --kernel-source shows it")
     parser.add_argument("--vex-out", help="Write the version's VEX here after the check")
     parser.add_argument("--vex-format", default="cyclonedx", choices=["cyclonedx", "openvex", "csaf"])
     parser.add_argument("--summary-out", help="Write the result as JSON here")
@@ -987,12 +1139,8 @@ def main(argv=None, env=None) -> int:
         print(f"  {name}: {what}, {len(data) / 1000:,.0f} KB")
     if len(found) > 40:
         print(f"  and {len(found) - 40} more")
-    ask_kernel = args.kernel or args.kernel_ref or args.kernel_vendor or args.kernel_repository
-    kernel = {"vendor": args.kernel_vendor, "repository": args.kernel_repository, "ref": args.kernel_ref}
-    if args.kernel and not any(kernel.values()):
-        kernel["repository"], kernel["ref"] = kernel_source(source)
-        if kernel["repository"]:
-            print(f"  for the kernel comparison: {kernel['repository']}, commit {kernel['ref']}")
+    ask_kernel = args.kernel or args.kernel_ref or args.kernel_vendor or args.kernel_repository or args.kernel_source
+    kernel = which_kernel(args, source) if ask_kernel else {}
     if args.preview:
         folder = Path(args.preview)
         for name, data, _ in [*found, *build, *vex]:

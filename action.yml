@@ -42,7 +42,7 @@ inputs:
     required: false
     default: "false"
   kernel-commit:
-    description: "The kernel commit your build used. Empty: from the SBOM"
+    description: "The vendor's commit your kernel is based on, not one of your own. Empty: from the SBOM or from kernel-source"
     required: false
     default: ""
   kernel-vendor:
@@ -51,6 +51,14 @@ inputs:
     default: ""
   kernel-repository:
     description: "Instead of a vendor: a public kernel repository on github.com or gitlab.com"
+    required: false
+    default: ""
+  kernel-source:
+    description: "Your own Git copy of the kernel, with its history: the vendor's commit it is based on is found in it, on the runner"
+    required: false
+    default: ""
+  kernel-own-patches:
+    description: "true or false: do you add your own patches to the vendor's kernel? Only needed when neither the SBOM nor kernel-source shows it"
     required: false
     default: ""
   build-info:
@@ -108,6 +116,8 @@ runs:
         IN_KERNEL_COMMIT: ${{ inputs.kernel-commit }}
         IN_KERNEL_VENDOR: ${{ inputs.kernel-vendor }}
         IN_KERNEL_REPOSITORY: ${{ inputs.kernel-repository }}
+        IN_KERNEL_SOURCE: ${{ inputs.kernel-source }}
+        IN_KERNEL_OWN: ${{ inputs.kernel-own-patches }}
         IN_BUILD_INFO: ${{ inputs.build-info }}
         IN_PREVIEW: ${{ inputs.preview }}
         IN_VEX_FILE: ${{ inputs.vex-file }}
@@ -121,7 +131,8 @@ runs:
         if [ "$IN_FAIL_KEV" = "true" ]; then args+=(--fail-on-kev); fi
         if [ "$IN_FAIL_MODIFICATION" = "true" ]; then args+=(--fail-on-modification); fi
         if [ "$IN_KERNEL" = "true" ]; then
-          args+=(--kernel "--kernel-ref=$IN_KERNEL_COMMIT" "--kernel-vendor=$IN_KERNEL_VENDOR" "--kernel-repository=$IN_KERNEL_REPOSITORY")
+          args+=(--kernel "--kernel-ref=$IN_KERNEL_COMMIT" "--kernel-vendor=$IN_KERNEL_VENDOR" "--kernel-repository=$IN_KERNEL_REPOSITORY"
+                 "--kernel-source=$IN_KERNEL_SOURCE" "--kernel-own-patches=$IN_KERNEL_OWN")
         fi
         if [ "$IN_BUILD_INFO" = "false" ]; then args+=(--no-build-info); fi
         if [ "$IN_PREVIEW" = "true" ]; then args+=(--preview watch-preview); fi
